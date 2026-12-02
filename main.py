@@ -34,11 +34,13 @@ EU = {
 }
 
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
-BATCH_SIZE = min(50, max(1, int(os.getenv("BATCH_SIZE", "50"))))
+BATCH_SIZE = min(100, max(1, int(os.getenv("BATCH_SIZE", "100"))))
 MAX_REQUESTS = max(1, int(os.getenv("MAX_REQUESTS", "5")))
 DELAY = float(os.getenv("REQUEST_DELAY_SECONDS", "1.5"))
-WAIT = int(os.getenv("RESPONSE_WAIT_SECONDS", "5"))
+WAIT = int(os.getenv("RESPONSE_WAIT_SECONDS", "15"))
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
+RESTART_EVERY = int(os.getenv("BROWSER_RESTART_EVERY", "25"))
+MAX_FAILED_REQUESTS = int(os.getenv("MAX_FAILED_REQUESTS", "3"))
 CHC_CLEARANCE = {c.strip().upper() for c in os.getenv("CHC_CLEARANCE_SERVICES", "SP2211").split(",") if c.strip()}
 
 FROM_DATE = os.getenv("FROM_DATE", "").strip()
@@ -163,10 +165,20 @@ def parse_yuntrack(item):
     }
 
 
+async def restart_browser(playwright, browser):
+    # Closing a dead browser raises; only the replacement matters.
+    try:
+        await browser.close()
+    except Exception:
+        pass
+    return await playwright.chromium.launch(headless=True)
+
+
 async def lookup_yuntrack(browser, numbers):
-    # One page load answers up to 50 comma-separated numbers; returns {number: parsed result}.
+    # One page load answers up to 100 comma-separated numbers; returns {number: parsed result}.
     page = await browser.new_page()
     answers = []
+    statuses = []
     tasks = set()
     found = asyncio.Event()
 
@@ -182,6 +194,8 @@ async def lookup_yuntrack(browser, numbers):
     async def inspect(response):
         if "/Track/Query" not in response.url:
             return
+
+        statuses.append(response.status)
 
         try:
             if 200 <= response.status < 300:
@@ -222,7 +236,10 @@ async def lookup_yuntrack(browser, numbers):
         await page.close()
 
     if not answers:
-        raise RuntimeError("No answer from yuntrack.com (blocked, slow or page changed)")
+        # A refused or unreadable answer is worth telling apart from no answer at all.
+        if statuses:
+            raise RuntimeError(f"yuntrack.com answered HTTP {statuses[-1]} with no usable data")
+        raise RuntimeError(f"No answer from yuntrack.com within {WAIT}s (blocked, slow or page changed)")
 
     results = {}
     for answer in answers:
@@ -286,7 +303,7 @@ def sync_deleted(conn):
 
 
 def load_records(conn):
-    # AWB rows never classified, or whose YunExpress lookup failed and has retries left; newest first.
+    # AWB rows never classified, still unreachable, or whose lookup failed and has retries left; newest first.
     sql = f"""
         SELECT
             a.`id` AS awb_id,
@@ -311,7 +328,8 @@ def load_records(conn):
         WHERE a.`is_deleted` = 0
             AND a.`number` <> ''
             AND (a.`number` LIKE 'YT%%' OR a.`number` LIKE 'TY%%' OR a.`number` LIKE 'SFC%%')
-            AND (c.`id` IS NULL OR (c.`lookup_status` = 'failed' AND c.`lookup_attempts` < %s))
+            AND (c.`id` IS NULL OR c.`lookup_status` = 'unreachable'
+                 OR (c.`lookup_status` = 'failed' AND c.`lookup_attempts` < %s))
             {"AND a.`created_at` >= %s" if FROM_DATE else ""}
         ORDER BY a.`id` DESC
     """
@@ -394,10 +412,17 @@ async def main():
             async with async_playwright() as playwright:
                 browser = await playwright.chromium.launch(headless=True)
 
+                failed_requests = 0
+
                 try:
                     for index, batch in enumerate(batches[:MAX_REQUESTS]):
                         if index and DELAY:
                             await asyncio.sleep(DELAY)
+
+                        # Chromium gets slower and heavier over a long run; a fresh one every so often keeps it steady.
+                        if index and RESTART_EVERY and index % RESTART_EVERY == 0:
+                            browser = await restart_browser(playwright, browser)
+                            log.info("Restarted Chromium after %s requests", index)
 
                         numbers = [row["tracking"].strip().upper() for row in batch]
                         log.info("Looking up %s YunExpress numbers", len(numbers))
@@ -407,6 +432,26 @@ async def main():
                         except Exception as exc:
                             results, batch_error = {}, str(exc)
                             log.warning("YunExpress request failed: %s", batch_error)
+
+                        # A dead Chromium says nothing about these numbers, so try them once on a fresh one.
+                        if batch_error:
+                            try:
+                                browser = await restart_browser(playwright, browser)
+                                results, batch_error = await lookup_yuntrack(browser, numbers), None
+                                log.info("Relaunched Chromium and the request succeeded")
+                            except Exception as exc:
+                                results, batch_error = {}, str(exc)
+                                log.warning("Request still failing after relaunching Chromium: %s", batch_error)
+
+                        failed_requests = failed_requests + 1 if batch_error else 0
+
+                        # Leave the rest for the next run rather than burning a retry on every number still to come.
+                        if failed_requests >= MAX_FAILED_REQUESTS:
+                            left = sum(len(b) for b in batches[index:MAX_REQUESTS])
+                            stats["waiting"] += left
+                            log.error("Stopped after %s failed requests in a row; %s numbers left for the next run.",
+                                      failed_requests, left)
+                            break
 
                         for row, tracking in zip(batch, numbers):
                             attempts = row["attempts"] + 1
@@ -437,26 +482,33 @@ async def main():
                                     log.error("%s for %s; needs_attention set, check the booking.", mismatch, tracking)
                                 continue
 
-                            # Never Standard on a failed lookup; retried until MAX_RETRIES, then flagged.
+                            # Never Standard on a failed lookup. A request that never answered says nothing about
+                            # the number, so it is left unreachable and every later run tries it again; only a real
+                            # answer with no productCode counts towards MAX_RETRIES.
                             error = batch_error or "No productCode for this number in the yuntrack.com answer"
+                            status = "unreachable" if batch_error else "failed"
                             needs_attention = int(attempts >= MAX_RETRIES)
                             save_records(conn, row["awb_rows"], row["tracking"], {
                                 "classification": "Not checked",
-                                "lookup_status": "failed",
-                                "lookup_attempts": attempts,
+                                "lookup_status": status,
+                                "lookup_attempts": min(attempts, 250),
                                 "lookup_error": error[:1000],
                                 "needs_attention": needs_attention,
                             })
                             stats["not_checked"] += 1
-                            log.warning("Lookup failed: %s, attempt %s/%s (%s)", tracking, attempts, MAX_RETRIES, error)
+                            log.warning("Lookup failed: %s, attempt %s/%s, %s (%s)",
+                                        tracking, attempts, MAX_RETRIES, status, error)
 
                             if needs_attention:
                                 stats["needs_attention"] += 1
-                                log.error("Repeated failure for %s; needs_attention set, investigate and notify "
-                                          "the operations team.", tracking)
+                                log.error("Repeated failure for %s (%s); needs_attention set, investigate and notify "
+                                          "the operations team.", tracking, status)
 
                 finally:
-                    await browser.close()
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
 
         log.info("Run summary: %s", json.dumps(stats))
 

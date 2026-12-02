@@ -9,9 +9,12 @@ Classifies every tracking number in `order_awb_number` and saves the result in `
 | Any other carrier (not `YT…`) | `Non-CHC` | none |
 | `YT…` (YunExpress), `productCode` ends in `-CHC` | `CHC` | yuntrack.com |
 | `YT…`, any other `productCode` | `Standard` | yuntrack.com |
-| `YT…`, lookup failed or empty | `Not checked` (never Standard) | retried on later runs |
+| `YT…`, yuntrack answered without a `productCode` | `Not checked` (never Standard) | `failed`: retried until `MAX_RETRIES`, and past it while the AWB is younger than `FAILED_RETRY_DAYS` |
+| `YT…`, no answer, HTTP error or dead browser | `Not checked` (never Standard) | `unreachable`: retried on every later run, never uses up a retry |
 
-YunExpress numbers are looked up once, `BATCH_SIZE` (max 50) numbers per request, at most `MAX_REQUESTS` requests per run with `REQUEST_DELAY_SECONDS` between them. A failed number is retried on the next runs; after `MAX_RETRIES` failures it gets `needs_attention = 1` and an `ERROR` line in `tracking_chc.log`. Numbers that are already classified are skipped.
+YunExpress numbers are looked up once, `BATCH_SIZE` (max 100, yuntrack's own ceiling) numbers per request, at most `MAX_REQUESTS` requests per run with `REQUEST_DELAY_SECONDS` between them. Numbers that are already classified are skipped.
+
+A failed lookup is retried, but how far depends on what failed. `unreachable` means the request itself never produced an answer, which says nothing about the number, so every later run tries it again and no retry is consumed. `failed` means yuntrack answered and had no `productCode` for it; that counts towards `MAX_RETRIES`, except that a parcel yuntrack has not registered yet looks exactly the same, so a `failed` number whose AWB is younger than `FAILED_RETRY_DAYS` keeps being retried past the ceiling, once every `FAILED_RETRY_HOURS`. `needs_attention = 1` and an `ERROR` line in the log are set only once the number is actually given up on, so the flag means "look at this", not "still working on it".
 
 A found YunExpress number whose `productCode` and `actualClearanceService` disagree is also flagged with `needs_attention = 1` and an `ERROR` line in `tracking_chc.log` with the reason (`lookup_error` stays empty; it only holds failed-lookup reasons). Examples: `-CHC` with a clearance service not in `CHC_CLEARANCE_SERVICES` (default `SP2211`), or a non-CHC code with one that is in it. The classification still follows `productCode`. An empty clearance service is not flagged, because yuntrack often leaves it out.
 
@@ -175,9 +178,11 @@ nano .env
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | Database login from step 7 |
 | `LOG_DB_NAME` (default `logs_db`), `LOG_DB_HOST`, `LOG_DB_PORT`, `LOG_DB_USER`, `LOG_DB_PASSWORD` | Where the `crons` run log lives. Empty values reuse the `DB_*` login; set them if the log DB is on another server |
 | `DRY_RUN` | `true` only logs what would be saved; `false` writes. Keep `true` for the first run |
-| `BATCH_SIZE` | YunExpress numbers per request, max 50 |
+| `BATCH_SIZE` | YunExpress numbers per request, max 100 (yuntrack returns only 100 whatever you ask for) |
 | `MAX_REQUESTS` | YunExpress requests per run (so up to `BATCH_SIZE × MAX_REQUESTS` numbers) |
-| `MAX_RETRIES` | Failed lookups before `needs_attention = 1` |
+| `MAX_RETRIES` | `failed` lookups before a number is given up on and flagged `needs_attention = 1`. `unreachable` lookups never count towards it |
+| `FAILED_RETRY_DAYS` | Keep retrying a `failed` number past `MAX_RETRIES` while its AWB is younger than this (default 14), because a parcel yuntrack has not registered yet answers the same way |
+| `FAILED_RETRY_HOURS` | Least time between those extra retries (default 12), so a young number costs one attempt a day rather than one per run |
 | `CHC_CLEARANCE_SERVICES` | Comma-separated `actualClearanceService` codes that mean CHC (default `SP2211`); used only for the mismatch flag |
 | `REQUEST_DELAY_SECONDS` | Pause between requests. Lower is faster but risks YunExpress blocking the server |
 | `RESPONSE_WAIT_SECONDS` | Longest wait for YunExpress to answer one number |
@@ -208,10 +213,10 @@ venv/bin/python main.py
 
 Always run it from this folder: the log file `tracking_chc.log` is written to the current directory.
 
-Every real run is recorded in `logs_db.crons` with `cron_type = 222` (`start_time`, `end_time`), the same way as the PHP crons. If a run started less than an hour ago has no `end_time` yet, a new run logs `still running; skipping` and exits, so overlapping cron runs cannot happen. An open run older than an hour counts as stuck: it is closed (`status = 0`) and the new run continues. Dry runs do not touch `crons`.
+Every real run is recorded in `logs_db.crons` with `cron_type = 227` (`start_time`, `end_time`), the same way as the PHP crons. If a run started less than an hour ago has no `end_time` yet, a new run logs `still running; skipping` and exits, so overlapping cron runs cannot happen. An open run older than an hour counts as stuck: it is closed (`status = 0`) and the new run continues. Dry runs do not touch `crons`.
 
 ```sql
-SELECT id, start_time, end_time, status FROM logs_db.crons WHERE cron_type = 222 ORDER BY id DESC LIMIT 10;
+SELECT id, start_time, end_time, status FROM logs_db.crons WHERE cron_type = 227 ORDER BY id DESC LIMIT 10;
 ```
 
 One run looks up at most `BATCH_SIZE × MAX_REQUESTS` YunExpress numbers (250 by default); the summary's `waiting` count is what is left for the next run. Run it again to continue:
@@ -269,7 +274,7 @@ Do this only after step 10 has run cleanly by hand.
    ```bash
    tail -5 /var/www/html/tracking-chc/tracking_chc.log
    tail -5 /var/www/html/tracking-chc/cron.log
-   mysql -h DB_HOST -u tracking_chc -p -e "SELECT id, start_time, end_time FROM logs_db.crons WHERE cron_type = 222 ORDER BY id DESC LIMIT 3;"
+   mysql -h DB_HOST -u tracking_chc -p -e "SELECT id, start_time, end_time FROM logs_db.crons WHERE cron_type = 227 ORDER BY id DESC LIMIT 3;"
    ```
 
    You should see `Run summary` in `tracking_chc.log` and a new `crons` row with both `start_time` and `end_time`. `cron.log` should be empty or show the same lines; any Python error there means the run failed. Then set the time back to `0 6,18 * * *`.
@@ -307,7 +312,7 @@ To look a number up again, delete its rows: `DELETE FROM order_awb_clearance WHE
 | Every lookup fails with `No productCode for this number` or `No answer from yuntrack.com` | Open `https://www.yuntrack.com/parcelTracking?id=<number>` in a browser. If it shows nothing there either, the number is not a real YunExpress number. If it does, YunExpress may be blocking the server's IP: raise `REQUEST_DELAY_SECONDS` |
 | `0 numbers to process` | Everything since `FROM_DATE` is already saved, or `FROM_DATE` is too recent |
 | `Access denied` / `Unknown database` | Check the DB values in `.env` and the grants in step 7 (including `logs_db.crons`) |
-| Run exits at once with `still running; skipping` | A run started under an hour ago has no `end_time`. If no run is actually going, it was killed hard: wait for the hour to pass, or close it with `UPDATE logs_db.crons SET status = 0 WHERE cron_type = 222 AND end_time IS NULL;` |
+| Run exits at once with `still running; skipping` | A run started under an hour ago has no `end_time`. If no run is actually going, it was killed hard: wait for the hour to pass, or close it with `UPDATE logs_db.crons SET status = 0 WHERE cron_type = 227 AND end_time IS NULL;` |
 | `ValueError: time data … does not match format` | `FROM_DATE` must be `YYYY-MM-DD` |
 | `Unknown column 'lookup_status'` (or `needs_attention`, `actual_clearance_service`) | The table is from before the requirement update: run step 6b |
 | Chromium does not start | See step 5 |
